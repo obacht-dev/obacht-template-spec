@@ -1,4 +1,4 @@
-# Authoring Obacht Templates (spec v2.9)
+# Authoring Obacht Templates (spec v2.10)
 
 This document is for community template authors. The spec lives at
 `schema/manifest-v2.json`; this is the human-readable companion.
@@ -68,6 +68,12 @@ actually depends on one:
   `minSpecVersion: "v2.9"`. A template that only tunes `readiness` can stay
   on its current revision; old agents simply keep reporting the generic
   install state.
+- **v2.10** — `spec.update` (`mode`, `minFrom`, `security`, `notes`): the
+  signed classification of the step to this version. See "Update strategy"
+  below. Additive; don't raise `minSpecVersion` for it, agents without
+  unattended updates ignore the block. From v2.10 on, spec revisions no
+  longer sort as plain strings (`"v2.10" < "v2.9"`); compare them with
+  `CompareSpecVersions` (Go) or `compareSpecVersions` (TS).
 
 ## Per-option resources (v2.9)
 
@@ -485,12 +491,69 @@ before adding them.
 
 ## Update strategy
 
-Every published manifest must bump `metadata.version` (semver). The
-registry rejects republishes of the same `name@version`.
+Every published manifest must bump `metadata.version` (semver). A changed
+manifest without a higher version never reaches a device.
 
-- **Patch** for image-digest-only updates
-- **Minor** for added config fields
-- **Major** for breaking config changes (registry warns; agent does not refuse)
+- **Patch** for image-digest-only updates and upstream patch releases
+- **Minor** for upstream minor releases and added optional config fields
+  (with a default)
+- **Major** for anything that needs the user: one-way data migration, changed
+  required config, manual steps
+
+What counts is the risk for the user's data, not the upstream version number.
+An upstream major that migrates nothing can be a template minor; an upstream
+patch that rewrites the database is a template major.
+
+### The `update` block (v2.10)
+
+Devices can be set to install template updates on their own. Whether a
+version qualifies is decided from the signed manifest, never from backend
+data, so the classification is part of what you sign:
+
+```yaml
+spec:
+  update:
+    mode: manual          # auto (default) | manual
+    minFrom: "1.2.0"      # installs older than this need the manual path
+    security: true        # this version fixes a security issue
+    notes: "Migrates the database on first start. Back up before updating."
+```
+
+An agent applies a newer version unattended only when all of these hold:
+
+- the major version is unchanged (a major bump is always manual),
+- `mode` is not `manual`,
+- the installed version is at least `minFrom` (when set),
+- both versions are plain `MAJOR.MINOR.PATCH` (no pre-release suffix).
+
+Everything else is offered to the user as a normal update they confirm.
+Leaving the block out means `mode: auto` with no `minFrom`. The rule has one
+definition: `AutoUpdateAllowed` (Go) / `autoUpdateAllowed` (TS).
+
+The block describes the step **to this version**. It does not carry over:
+when the next release is harmless again, drop `mode: manual`, but keep a
+`minFrom` that points at this version so older installs cannot skip it.
+
+Use `mode: manual` when a release is formally a patch or minor but behaves
+differently:
+
+- the app or its database migrates data in a way the previous version cannot
+  read (database engine majors such as PostgreSQL 16 to 17 or MySQL 8.0 to
+  8.4, app majors such as Ghost 5 to 6),
+- a config field became required or changed meaning,
+- the user has to do something before or after (export, re-login, re-pair),
+- visible behaviour changes in a way people must know first (a forced login,
+  a changed default port or path).
+
+The agent rolls back config and images when an unattended update fails its
+health check. It does not snapshot data. A version that migrates data on
+start and is still marked `auto` can therefore leave an instance that neither
+the old nor the new version runs. When in doubt, mark it `manual`.
+
+`security: true` shortens the wait before devices install the version and
+labels it in the UI. Use it only for real security fixes, and say which in
+`notes`. `notes` is plain text, at most 500 characters, shown next to the
+update and in update events.
 
 ## Worked examples
 

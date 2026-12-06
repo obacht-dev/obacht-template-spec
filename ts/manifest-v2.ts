@@ -50,7 +50,14 @@ export const MANIFEST_V2_API_VERSION = 'obacht.dev/v2' as const;
 // (the instance's managed data directory). Additive: older agents ignore the
 // fields and never resolve the placeholder, so a template that depends on them
 // sets minSpecVersion: "v2.9".
-export const SUPPORTED_SPEC_VERSION = 'v2.9' as const;
+// v2.10: adds the optional `spec.update` block (mode, minFrom, security,
+// notes): the signed classification of the step TO this version. It decides
+// whether an agent with unattended updates may apply the version on its own
+// (see autoUpdateAllowed below). Additive: agents without unattended updates
+// ignore it, so don't raise minSpecVersion for it. Note that spec revisions
+// are not lexically ordered from here on ("v2.10" < "v2.9" as strings):
+// compare them with compareSpecVersions.
+export const SUPPORTED_SPEC_VERSION = 'v2.10' as const;
 
 /**
  * Host placeholders the agent resolves at apply time from facts only the
@@ -148,6 +155,90 @@ export interface ManifestV2Spec {
    * and api ignore it.
    */
   hosting?: ManifestV2Hosting;
+  /**
+   * Spec v2.10: how the step TO this version may be applied to an installed
+   * instance. Part of the signed manifest on purpose, so no backend can
+   * relabel a risky update as harmless. Absent means mode "auto".
+   */
+  update?: ManifestV2Update;
+}
+
+export type UpdateMode = 'auto' | 'manual';
+
+export interface ManifestV2Update {
+  /**
+   * "manual" when this version needs the user: one-way data migration,
+   * changed required config, manual steps. Default "auto". A major version
+   * bump is always manual, whatever this says.
+   */
+  mode?: UpdateMode;
+  /**
+   * Lowest installed template version (plain MAJOR.MINOR.PATCH) that may take
+   * this update unattended. Must not be higher than metadata.version.
+   */
+  minFrom?: string;
+  /** True when this version fixes a security issue. */
+  security?: boolean;
+  /** Short plain-text note for the user, at most 500 characters. */
+  notes?: string;
+}
+
+export const UPDATE_NOTES_MAX_LEN = 500;
+
+export type UpdateBlockedReason = 'not_newer' | 'bad_version' | 'major' | 'manual' | 'min_from';
+
+const CORE_VERSION_RE = /^(\d{1,9})\.(\d{1,9})\.(\d{1,9})$/;
+
+function parseCoreVersion(v: unknown): [number, number, number] | null {
+  if (typeof v !== 'string') return null;
+  const m = CORE_VERSION_RE.exec(v);
+  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+}
+
+function compareCore(a: [number, number, number], b: [number, number, number]): number {
+  for (let i = 0; i < 3; i++) {
+    if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1;
+  }
+  return 0;
+}
+
+/**
+ * The one definition of "may an agent apply this version without the user"
+ * (mirrors AutoUpdateAllowed in go/manifest). `installed` is the version on
+ * the device, `candidate` the metadata.version of the verified new manifest,
+ * `update` its spec.update block. Clients use it to label an update as
+ * "installs itself" vs "needs you"; the agent is the one that enforces it.
+ * It only answers the manifest side: device policy, wait time, health and
+ * config compatibility are separate checks.
+ */
+export function autoUpdateAllowed(
+  installed: string,
+  candidate: string,
+  update?: ManifestV2Update | null,
+): { allowed: true } | { allowed: false; reason: UpdateBlockedReason } {
+  const iv = parseCoreVersion(installed);
+  const cv = parseCoreVersion(candidate);
+  if (!iv || !cv) return { allowed: false, reason: 'bad_version' };
+  if (compareCore(cv, iv) <= 0) return { allowed: false, reason: 'not_newer' };
+  if (cv[0] !== iv[0]) return { allowed: false, reason: 'major' };
+  if (update?.mode === 'manual') return { allowed: false, reason: 'manual' };
+  if (update?.minFrom !== undefined && update.minFrom !== '') {
+    const mf = parseCoreVersion(update.minFrom);
+    if (!mf) return { allowed: false, reason: 'bad_version' };
+    if (compareCore(iv, mf) < 0) return { allowed: false, reason: 'min_from' };
+  }
+  return { allowed: true };
+}
+
+/**
+ * Numeric comparison of spec revisions ("v2.9" < "v2.10"). Returns a negative
+ * number, 0 or a positive number; NaN when either side is malformed.
+ */
+export function compareSpecVersions(a: string, b: string): number {
+  const pa = /^v(\d+)\.(\d+)$/.exec(a);
+  const pb = /^v(\d+)\.(\d+)$/.exec(b);
+  if (!pa || !pb) return NaN;
+  return Number(pa[1]) - Number(pb[1]) || Number(pa[2]) - Number(pb[2]);
 }
 
 export interface ManifestV2Hosting {
@@ -521,7 +612,39 @@ export function validateManifestV2(input: unknown): ValidationResult {
   }
   validateMetadata(m.metadata, errors);
   validateSpec(m.spec, errors);
+  // v2.10 cross-check: an update block cannot require a newer installed
+  // version than the one it ships.
+  const minFrom = parseCoreVersion((m.spec as { update?: { minFrom?: unknown } } | undefined)?.update?.minFrom);
+  const ownVersion = parseCoreVersion(m.metadata?.version);
+  if (minFrom && ownVersion && compareCore(minFrom, ownVersion) > 0) {
+    errors.push({ path: 'spec.update.minFrom', message: 'must not be higher than metadata.version' });
+  }
   return { valid: errors.length === 0, errors };
+}
+
+function validateUpdate(update: unknown, errors: ValidationError[]): void {
+  if (typeof update !== 'object' || update === null || Array.isArray(update)) {
+    errors.push({ path: 'spec.update', message: 'must be an object' });
+    return;
+  }
+  const u = update as Record<string, unknown>;
+  for (const k of Object.keys(u)) {
+    if (k !== 'mode' && k !== 'minFrom' && k !== 'security' && k !== 'notes') {
+      errors.push({ path: `spec.update.${k}`, message: 'unknown key' });
+    }
+  }
+  if (u.mode !== undefined && u.mode !== 'auto' && u.mode !== 'manual') {
+    errors.push({ path: 'spec.update.mode', message: 'must be "auto" or "manual"' });
+  }
+  if (u.minFrom !== undefined && !parseCoreVersion(u.minFrom)) {
+    errors.push({ path: 'spec.update.minFrom', message: 'must be a plain MAJOR.MINOR.PATCH version' });
+  }
+  if (u.security !== undefined && typeof u.security !== 'boolean') {
+    errors.push({ path: 'spec.update.security', message: 'must be a boolean' });
+  }
+  if (u.notes !== undefined && (typeof u.notes !== 'string' || [...u.notes].length > UPDATE_NOTES_MAX_LEN)) {
+    errors.push({ path: 'spec.update.notes', message: `must be a string of at most ${UPDATE_NOTES_MAX_LEN} characters` });
+  }
 }
 
 function validateMetadata(md: ManifestV2Metadata | undefined, errors: ValidationError[]): void {
@@ -585,6 +708,9 @@ function validateSpec(sp: ManifestV2Spec | undefined, errors: ValidationError[])
       }
     }
   }
+
+  // v2.10: signed update classification.
+  if (sp.update !== undefined) validateUpdate(sp.update, errors);
 
   if (sp.secretsSchema !== undefined) {
     if (!Array.isArray(sp.secretsSchema)) errors.push({ path: 'spec.secretsSchema', message: 'must be an array' });

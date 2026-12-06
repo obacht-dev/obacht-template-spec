@@ -20,6 +20,7 @@ jobs:
           pnpm install --no-frozen-lockfile
           pnpm tsx scripts/validate-examples.ts
           pnpm tsx scripts/test-allowlist.ts
+          pnpm tsx scripts/test-update.ts
 
   go:
     runs-on: ubuntu-latest

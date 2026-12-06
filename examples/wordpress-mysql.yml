@@ -29,6 +29,13 @@ spec:
   minSpecVersion: "v2.1"
   minAgentVersion: "0.3.0"
 
+  # v2.10: classifies the step TO this version for installed instances.
+  # Leave the block out for a plain "auto" update. A release that moves the
+  # bundled MySQL to a new major would set mode: manual here.
+  update:
+    mode: auto
+    notes: "Example only. Shown next to the update in the UI."
+
   compatibility:
     devices: [raspberry-pi-4, raspberry-pi-5]
     architectures: [linux/arm64, linux/amd64]
