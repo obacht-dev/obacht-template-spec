@@ -15,7 +15,7 @@ metadata:
   displayName: Ghost
   version: "1.0.0"
 spec:
-  minSpecVersion: "v2.9"
+  minSpecVersion: "v2.10"
   minAgentVersion: "0.3.0"
   compatibility:
     architectures: [linux/arm64]
@@ -422,6 +422,118 @@ func TestIsHostPlaceholder(t *testing.T) {
 	for _, name := range []string{"host.other", "${cfg.model}", "secret.x", ""} {
 		if IsHostPlaceholder(name) {
 			t.Errorf("%q must not be a host placeholder", name)
+		}
+	}
+}
+
+func TestUnmarshalUpdateBlock(t *testing.T) {
+	const y = `
+apiVersion: obacht.dev/v2
+kind: Template
+metadata: { name: demo, displayName: Demo, version: "2.1.0" }
+spec:
+  minSpecVersion: "v2.1"
+  compatibility: { architectures: ["linux/arm64"] }
+  runtime: { type: container, container: { image: "x/y:1@sha256:0000000000000000000000000000000000000000000000000000000000000000" } }
+  update:
+    mode: manual
+    minFrom: "2.0.3"
+    security: true
+    notes: "Back up first, the database is migrated on start."
+`
+	var m Manifest
+	if err := yaml.Unmarshal([]byte(y), &m); err != nil {
+		t.Fatal(err)
+	}
+	u := m.Spec.Update
+	if u == nil || u.Mode != UpdateModeManual || u.MinFrom != "2.0.3" || !u.Security || u.Notes == "" {
+		t.Fatalf("update block not decoded: %+v", u)
+	}
+	if err := u.Validate(m.Metadata.Version); err != nil {
+		t.Fatalf("valid block rejected: %v", err)
+	}
+}
+
+func TestUpdateValidate(t *testing.T) {
+	var nilU *Update
+	if err := nilU.Validate("1.0.0"); err != nil {
+		t.Fatalf("nil block must be valid: %v", err)
+	}
+	if nilU.EffectiveMode() != UpdateModeAuto || (&Update{}).EffectiveMode() != UpdateModeAuto {
+		t.Fatal("default mode must be auto")
+	}
+	bad := []Update{
+		{Mode: "automatic"},
+		{MinFrom: "1.2"},
+		{MinFrom: "v1.2.3"},
+		{MinFrom: "1.2.3-rc1"},
+		{MinFrom: "1.3.0"}, // higher than the manifest version below
+		{Notes: strings.Repeat("x", UpdateNotesMaxLen+1)},
+	}
+	for i, u := range bad {
+		u := u
+		if err := u.Validate("1.2.5"); err == nil {
+			t.Errorf("case %d: %+v must be rejected", i, u)
+		}
+	}
+	ok := Update{Mode: UpdateModeAuto, MinFrom: "1.2.5", Notes: strings.Repeat("ä", UpdateNotesMaxLen)}
+	if err := ok.Validate("1.2.5"); err != nil {
+		t.Errorf("valid block rejected: %v", err)
+	}
+}
+
+func TestAutoUpdateAllowed(t *testing.T) {
+	cases := []struct {
+		installed, candidate string
+		u                    *Update
+		want                 bool
+		reason               string
+	}{
+		{"1.2.3", "1.2.4", nil, true, ""},
+		{"1.2.3", "1.3.0", &Update{}, true, ""},
+		{"1.2.3", "1.10.0", &Update{Mode: UpdateModeAuto}, true, ""},
+		{"1.9.0", "1.10.0", nil, true, ""}, // numeric, not lexical
+		{"1.2.3", "1.2.3", nil, false, UpdateBlockedNotNewer},
+		{"1.2.3", "1.2.2", nil, false, UpdateBlockedNotNewer},
+		{"1.2.3", "2.0.0", nil, false, UpdateBlockedMajor},
+		{"1.2.3", "2.0.0", &Update{Mode: UpdateModeAuto}, false, UpdateBlockedMajor},
+		{"0.9.0", "1.0.0", nil, false, UpdateBlockedMajor},
+		{"1.2.3", "1.2.4", &Update{Mode: UpdateModeManual}, false, UpdateBlockedManual},
+		{"1.2.3", "1.4.0", &Update{MinFrom: "1.3.0"}, false, UpdateBlockedMinFrom},
+		{"1.3.0", "1.4.0", &Update{MinFrom: "1.3.0"}, true, ""},
+		{"1.2.3", "1.2.4-rc1", nil, false, UpdateBlockedBadVersion},
+		{"unknown", "1.2.4", nil, false, UpdateBlockedBadVersion},
+		{"", "1.2.4", nil, false, UpdateBlockedBadVersion},
+		{"1.2.3", "1.2.4", &Update{MinFrom: "nope"}, false, UpdateBlockedBadVersion},
+	}
+	for _, c := range cases {
+		got, reason := AutoUpdateAllowed(c.installed, c.candidate, c.u)
+		if got != c.want || reason != c.reason {
+			t.Errorf("AutoUpdateAllowed(%q, %q, %+v) = %v, %q; want %v, %q",
+				c.installed, c.candidate, c.u, got, reason, c.want, c.reason)
+		}
+	}
+}
+
+func TestCompareSpecVersions(t *testing.T) {
+	cases := []struct {
+		a, b string
+		want int
+		ok   bool
+	}{
+		{"v2.9", "v2.10", -1, true},
+		{"v2.10", "v2.9", 1, true},
+		{"v2.10", "v2.10", 0, true},
+		{"v2.4", SupportedSpecVersion, -1, true},
+		{"v3.0", "v2.10", 1, true},
+		{"2.9", "v2.10", 0, false},
+		{"v2", "v2.10", 0, false},
+		{"v2.9.1", "v2.10", 0, false},
+	}
+	for _, c := range cases {
+		got, ok := CompareSpecVersions(c.a, c.b)
+		if got != c.want || ok != c.ok {
+			t.Errorf("CompareSpecVersions(%q, %q) = %d, %v; want %d, %v", c.a, c.b, got, ok, c.want, c.ok)
 		}
 	}
 }

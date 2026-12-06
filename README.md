@@ -39,6 +39,7 @@ Revisions since v2.1 (see [`docs/AUTHORING.md`](docs/AUTHORING.md) for detail):
 | v2.7 | optional `advanced: true` on a config field — Easy-Mode clients hide it (install falls back to its `default`); render-only, agent/api unaffected |
 | v2.8 | Pi system-runtime flavors `managed_service` (digest-pinned host binary as agent-generated hardened systemd unit) + `kiosk` marker; `compatibility.requiresFeatures`; `configField.optionsSource` (device-inventory selects). Withdraws the never-shipped free-form `unitName`/`unitTemplate` flavor |
 | v2.9 | `configField.optionRequirements` (per-select-option minimum RAM/disk); render-only `spec.hosting` hints (`recommendBasicAuth`); `services[].readiness` (`path`, `expectStatus`, `timeoutSeconds`: tunes the post-install HTTP probe behind the instance's `service_ready` state that install wizards wait on); `host_service.post_start` (loopback HTTP hooks the agent runs after a macOS host service is up, e.g. an Ollama model pull); `${host.data}` placeholder in `host_service.env` values and `args` (the instance's managed data directory) |
+| v2.10 | `spec.update` (`mode`, `minFrom`, `security`, `notes`): the signed classification of the step to this version. Decides whether an agent with unattended updates may apply it on its own (`AutoUpdateAllowed` / `autoUpdateAllowed`); a major bump is always manual. Spec revisions are compared numerically from here on (`CompareSpecVersions` / `compareSpecVersions`) |
 
 ## Quick reference
 

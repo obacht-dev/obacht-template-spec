@@ -1,19 +1,22 @@
 // Package manifest defines Go types for the obacht.dev/v2 template manifest,
-// spec revision v2.9.
+// spec revision v2.10.
 //
 // The schema is owned by https://github.com/obacht-dev/obacht-template-spec —
 // keep these types in sync with schema/manifest-v2.json and ts/manifest-v2.ts.
 // The agent uses these types to deserialise manifests fetched from the
 // registry; for full structural validation, validate against the JSON Schema
 // in schema/manifest-v2.json instead of writing a hand-rolled validator. The
-// small Validate helpers on Readiness and PostStartHook exist because the
-// agent must enforce those contracts at apply time regardless of what the
-// registry checked.
+// small Validate helpers on Readiness, PostStartHook and Update exist because
+// the agent must enforce those contracts at apply time regardless of what the
+// registry checked. AutoUpdateAllowed is the one definition of the v2.10
+// unattended-update rule.
 package manifest
 
 import (
+	"errors"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -31,7 +34,8 @@ const (
 	// v2.9 configField.optionRequirements, the render-only spec.hosting hints,
 	// services[].readiness (post-install HTTP readiness probe), the macOS
 	// host_service.post_start hooks and the ${host.data} placeholder.
-	SupportedSpecVersion = "v2.9"
+	// v2.10 the spec.update block (signed update classification).
+	SupportedSpecVersion = "v2.10"
 )
 
 // Host placeholders are resolved by the agent at apply time from facts only
@@ -120,6 +124,194 @@ type Spec struct {
 	// Auth is a property of the attached domain, never of the template; the
 	// agent and api ignore this block.
 	Hosting *Hosting `yaml:"hosting,omitempty" json:"hosting,omitempty"`
+
+	// Update (v2.10) classifies the step TO this version for instances that
+	// are already installed. It sits in the signed manifest so that no
+	// backend can relabel a risky update as harmless. Nil means "auto".
+	Update *Update `yaml:"update,omitempty" json:"update,omitempty"`
+}
+
+// Update modes (v2.10).
+const (
+	UpdateModeAuto   = "auto"
+	UpdateModeManual = "manual"
+)
+
+// Update is the v2.10 signed update classification. A nil *Update is valid
+// and behaves like mode "auto" with no minFrom.
+type Update struct {
+	// Mode is "auto" (default) or "manual". Manual means the user has to
+	// trigger this update: one-way migration, changed required config,
+	// manual steps.
+	Mode string `yaml:"mode,omitempty" json:"mode,omitempty"`
+	// MinFrom is the lowest installed version that may take this update
+	// unattended. Empty means any older version with the same major.
+	MinFrom string `yaml:"minFrom,omitempty" json:"minFrom,omitempty"`
+	// Security marks a version that fixes a security issue.
+	Security bool `yaml:"security,omitempty" json:"security,omitempty"`
+	// Notes is a short plain-text note for the user (max 500 characters).
+	Notes string `yaml:"notes,omitempty" json:"notes,omitempty"`
+}
+
+// UpdateNotesMaxLen bounds Update.Notes.
+const UpdateNotesMaxLen = 500
+
+// Validate checks the block on its own. manifestVersion is metadata.version
+// of the manifest carrying it; pass "" to skip the minFrom <= version check.
+func (u *Update) Validate(manifestVersion string) error {
+	if u == nil {
+		return nil
+	}
+	if u.Mode != "" && u.Mode != UpdateModeAuto && u.Mode != UpdateModeManual {
+		return fmt.Errorf("update.mode must be %q or %q", UpdateModeAuto, UpdateModeManual)
+	}
+	if len([]rune(u.Notes)) > UpdateNotesMaxLen {
+		return fmt.Errorf("update.notes must be at most %d characters", UpdateNotesMaxLen)
+	}
+	if u.MinFrom != "" {
+		mf, ok := parseCoreVersion(u.MinFrom)
+		if !ok {
+			return errors.New("update.minFrom must be a plain MAJOR.MINOR.PATCH version")
+		}
+		if manifestVersion != "" {
+			mv, ok := parseCoreVersion(manifestVersion)
+			if ok && compareCore(mf, mv) > 0 {
+				return errors.New("update.minFrom must not be higher than metadata.version")
+			}
+		}
+	}
+	return nil
+}
+
+// EffectiveMode returns the mode with the default applied. Safe on nil.
+func (u *Update) EffectiveMode() string {
+	if u == nil || u.Mode == "" {
+		return UpdateModeAuto
+	}
+	return u.Mode
+}
+
+// Reasons returned by AutoUpdateAllowed when the answer is no. They are
+// stable identifiers, meant for events and UI lookups.
+const (
+	UpdateBlockedNotNewer   = "not_newer"
+	UpdateBlockedBadVersion = "bad_version"
+	UpdateBlockedMajor      = "major"
+	UpdateBlockedManual     = "manual"
+	UpdateBlockedMinFrom    = "min_from"
+)
+
+// AutoUpdateAllowed is the single definition of "may an agent apply this
+// version without the user". installed is the version running on the device,
+// candidate is metadata.version of the verified new manifest, u its
+// spec.update block (may be nil). It returns false with one of the
+// UpdateBlocked* reasons unless ALL of these hold:
+//
+//   - both versions are plain MAJOR.MINOR.PATCH (pre-release or build
+//     suffixes are never applied unattended),
+//   - candidate is strictly newer than installed,
+//   - the major version is unchanged,
+//   - the mode is not "manual",
+//   - installed is >= minFrom when minFrom is set.
+//
+// It only answers the manifest side. Device policy, wait time, health and
+// config compatibility are the agent's business.
+func AutoUpdateAllowed(installed, candidate string, u *Update) (bool, string) {
+	iv, ok1 := parseCoreVersion(installed)
+	cv, ok2 := parseCoreVersion(candidate)
+	if !ok1 || !ok2 {
+		return false, UpdateBlockedBadVersion
+	}
+	if compareCore(cv, iv) <= 0 {
+		return false, UpdateBlockedNotNewer
+	}
+	if cv[0] != iv[0] {
+		return false, UpdateBlockedMajor
+	}
+	if u.EffectiveMode() == UpdateModeManual {
+		return false, UpdateBlockedManual
+	}
+	if u != nil && u.MinFrom != "" {
+		mf, ok := parseCoreVersion(u.MinFrom)
+		if !ok {
+			return false, UpdateBlockedBadVersion
+		}
+		if compareCore(iv, mf) < 0 {
+			return false, UpdateBlockedMinFrom
+		}
+	}
+	return true, ""
+}
+
+// CompareSpecVersions compares two spec revisions numerically ("v2.9" <
+// "v2.10"; as plain strings they sort the other way round). It returns -1, 0
+// or 1, and ok=false when either side is not of the form v<major>.<minor>.
+func CompareSpecVersions(a, b string) (cmp int, ok bool) {
+	pa, oka := parseSpecVersion(a)
+	pb, okb := parseSpecVersion(b)
+	if !oka || !okb {
+		return 0, false
+	}
+	for i := 0; i < 2; i++ {
+		if pa[i] != pb[i] {
+			if pa[i] < pb[i] {
+				return -1, true
+			}
+			return 1, true
+		}
+	}
+	return 0, true
+}
+
+func parseSpecVersion(s string) ([2]int, bool) {
+	var out [2]int
+	if !strings.HasPrefix(s, "v") {
+		return out, false
+	}
+	v, ok := parseCoreVersion(s[1:] + ".0")
+	if !ok {
+		return out, false
+	}
+	out[0], out[1] = v[0], v[1]
+	return out, true
+}
+
+// parseCoreVersion parses a strict MAJOR.MINOR.PATCH version (no "v" prefix,
+// no pre-release or build suffix, no leading "+"/"-" signs).
+func parseCoreVersion(s string) ([3]int, bool) {
+	var out [3]int
+	parts := strings.Split(s, ".")
+	if len(parts) != 3 {
+		return out, false
+	}
+	for i, p := range parts {
+		if p == "" || len(p) > 9 {
+			return out, false
+		}
+		for _, c := range p {
+			if c < '0' || c > '9' {
+				return out, false
+			}
+		}
+		n, err := strconv.Atoi(p)
+		if err != nil {
+			return out, false
+		}
+		out[i] = n
+	}
+	return out, true
+}
+
+func compareCore(a, b [3]int) int {
+	for i := 0; i < 3; i++ {
+		if a[i] != b[i] {
+			if a[i] < b[i] {
+				return -1
+			}
+			return 1
+		}
+	}
+	return 0
 }
 
 // Hosting holds the v2.9 render-only Hosting-step hints.
